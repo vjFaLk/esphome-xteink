@@ -118,6 +118,26 @@ bool matchUc81xx(const uint8_t ver[5], uint8_t flg) {
   return !verIsFloating(ver);
 }
 
+// VER LUT_VER byte (ver[2]) -> UltraChip part, from the stock panel table (X4C
+// V7.1.21 @DROM 0x3c265930, keys 0x100|id): 0x01 QY / 0x40 BOE 4.28 = UC8179;
+// 0x02 QY / 0x68 ZHX 4.28 / 0x69 ZHX 4.42 / 0x41 BOE 4.28 D / 0x42 BOE 4.28 E =
+// UC8279. 0x03 and 0x67 come from the X4 Pro 260917 registry: 0x03 is a QY-class
+// UC8279 sharing the 0x02 tables; 0x67 is a UC8279 stock drives from OTP only.
+// Xteink confirmed the BOE IDs for the X4 Pro (Nov 2026): send VER, read five
+// bytes, ignore the two leading 0x00 bytes; byte 2 = 0x40 is a UC8179, 0x41 or
+// 0x42 a UC8279. These panels carry their own waveforms in OTP.
+bool verIdIsUc8179(uint8_t id) { return id == 0x01 || id == 0x40; }
+bool verIdIsUc8279(uint8_t id) {
+  return id == 0x02 || id == 0x03 || id == 0x41 || id == 0x42 || id == 0x67 || id == 0x68 || id == 0x69;
+}
+
+// Vendor identification as Xteink describes it for the X4 family: VER reads
+// 00 00 <panel id> with a panel id from the stock table. A floating line reads
+// a uniform 00 or FF pattern, so it cannot produce this shape.
+bool verIsStockPanelId(const uint8_t ver[5]) {
+  return ver[0] == 0x00 && ver[1] == 0x00 && (verIdIsUc8179(ver[2]) || verIdIsUc8279(ver[2]));
+}
+
 bool runDisplayProbePass(const EpdProbePins& p, uint8_t ver[5], uint8_t* flg, uint8_t rstLowMs) {
   pinMode(p.cs, OUTPUT);
   digitalWrite(p.cs, HIGH);
@@ -267,10 +287,19 @@ DisplayControllerVerdict probeDisplayController(const EpdProbePins& p, uint8_t v
   uint8_t flg1 = 0;
   const bool pass1 = runDisplayProbePass(p, ver1, &flg1, /*rstLowMs=*/1);
   delay(2);
-  const bool pass2 = runDisplayProbePass(p, ver2, nullptr, /*rstLowMs=*/pass1 ? 50 : 1);
+  // A stock panel ID on pass 1 also earns the vendor reset timing on pass 2,
+  // even when FLG did not match: the ID alone is what stock decides on.
+  const bool pass2 =
+      runDisplayProbePass(p, ver2, nullptr, /*rstLowMs=*/(pass1 || verIsStockPanelId(ver1)) ? 50 : 1);
 
   const bool verAgree = memcmp(ver1, ver2, 5) == 0;
   bool confirmed = pass1 && pass2 && verAgree;
+  // Stock-ID match: Xteink's identification reads VER only, with no FLG check.
+  // A new panel whose FLG reads 00/FF or BUSY_N clear right after reset would
+  // otherwise fail the signature above and be driven as an SSD1677 (blank
+  // screen). Two agreeing 00 00 <stock id> reads are positive evidence.
+  const bool stockId = !confirmed && verAgree && verIsStockPanelId(ver1);
+  if (stockId) confirmed = true;
   // FLG is a driven idle status (not a floating 0xFF / dead 0x00, BUSY_N set).
   const bool flgDriven = flg1 != 0x00 && flg1 != 0xFF && (flg1 & 0x01) == 0x01;
 
@@ -278,7 +307,7 @@ DisplayControllerVerdict probeDisplayController(const EpdProbePins& p, uint8_t v
   g_probeDiag = {};
   g_probeDiag.valid = true;
   g_probeDiag.verBytesRead = 5;
-  memcpy(g_probeDiag.ver, pass1 && pass2 ? ver2 : ver1, 5);
+  memcpy(g_probeDiag.ver, (pass1 && pass2) || stockId ? ver2 : ver1, 5);
   g_probeDiag.flg = flg1;
   g_probeDiag.promoted = false;
   g_probeDiag.mtpValid = false;
@@ -428,69 +457,67 @@ bool applyXteinkDisplayController() {
     Serial.printf("[%lu] [XTDET] NVS hw_calib/screenType: not set\n", millis());
   }
 
-  // X4 Classic. Factory-provisioned NVS hw_calib/screenType is the first-choice
-  // truth when present: 1/0x0B -> UC8179, 2/0x0C -> UC8279, else -> SSD1677.
-  // When it is ABSENT (field units that ran the old eepUser-era stock never had
-  // hw_calib written), do what the current stock build does: the X3-style VER
-  // probe. The X4C has no MISO, but the VER read is half-duplex on SDA/MOSI —
-  // stock (V7.1.7, FUN_4200a778) resets, writes 0x70, flips SDA to input and
-  // clocks 3 bytes, then selects the driver from ver[2] against its panel
-  // table: 0x01 = UC8179 (QY), 0x02/0x68/0x69 = UC8279 (QY/ZHX), no match =
-  // GDEQ0426T82 (the SSD1677 part).
+  // X4 Classic: the stock VER probe decides, as in current stock (V7.1.21 has no
+  // hw_calib/screenType reads). The X4C has no MISO, but the VER read is
+  // half-duplex on SDA/MOSI — stock resets, writes 0x70, flips SDA to input and
+  // clocks 3 bytes, then selects the driver from ver[2] against its panel table
+  // (see verIdIsUc8179/verIdIsUc8279). NVS screenType is consulted only when
+  // the ID is unrecognized: 1/0x0B -> UC8179, 2/0x0C -> UC8279, else SSD1677.
 #if FREEINK_DEVICE_X4CLASSIC
   if (BoardConfig::isX4Classic()) {
-    if (haveScreenType) {
-      if (screenTypeIsUltraChip(screenType)) {
-        const bool is8279 = (screenType == 2 || screenType == 0x0C);
-        BoardConfig::ACTIVE.displayController =
-            is8279 ? BoardConfig::DisplayController::UC8279 : BoardConfig::DisplayController::UC8179;
-        g_probeDiag.promoted = true;
-        if (Serial)
-          Serial.printf("[%lu] [XTDET] X4C: NVS screenType=%u -> %s (probe skipped)\n", millis(), screenType,
-                        is8279 ? "UC8279" : "UC8179");
-        return true;
-      }
-      // An explicit non-UltraChip value (stock writes 3) is a positive SSD1677
-      // verdict — honor it.
-      if (Serial) Serial.printf("[%lu] [XTDET] X4C: keeping SSD1677 (screenType=%u)\n", millis(), screenType);
-      return false;
-    }
     const auto& d = BoardConfig::ACTIVE.display;
     const EpdProbePins p{d.sclk, d.mosi, d.cs, d.dc, d.rst, d.busy};
     uint8_t ver[5] = {0};
     probeX3DisplayController(p, ver, nullptr);
     const uint8_t id = ver[2];
-    const bool is8179 = id == 0x01;
-    // 0x03 and 0x67 come from the X4 Pro 260917 stock build's panel LUT
-    // registry: 0x03 is a QY-class UC8279 sharing the 0x02 tables; 0x67 is a
-    // UC8279 stock drives from OTP only (no external-LUT set, excluded from
-    // the ZHX fallback — the driver reports grayscale unsupported for it).
-    const bool is8279 = id == 0x02 || id == 0x03 || id == 0x67 || id == 0x68 || id == 0x69;
-    if (Serial)
-      Serial.printf("[%lu] [XTDET] X4C: screenType unset, VER probe id=%02X -> %s\n", millis(), id,
-                    is8179 ? "UC8179" : is8279 ? "UC8279" : "unrecognized -> UC8279 default");
-    if (!is8179 && !is8279 && Serial) {
+    const bool is8179 = verIdIsUc8179(id);
+    const bool is8279 = verIdIsUc8279(id);
+    if (is8179 || is8279) {
+      BoardConfig::ACTIVE.displayController =
+          is8179 ? BoardConfig::DisplayController::UC8179 : BoardConfig::DisplayController::UC8279;
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      g_probeDiag.promoted = true;
+      if (Serial)
+        Serial.printf("[%lu] [XTDET] X4C: VER probe id=%02X -> %s\n", millis(), id, is8179 ? "UC8179" : "UC8279");
+      return true;
+    }
+    if (Serial) {
       // Unknown silicon: dump the MTP Command Default Setting block so a field
       // log identifies the part outright — TRES in this block is the panel's
       // own programmed resolution, which separates the 800x480 parts from any
       // new glass (552x768 / 3.68" classes seen in newer stock enums).
       uint8_t raw[sizeof(g_probeDiag.mtp) + 1] = {0};
+      // The VER probe released the bus; drive it again for this read.
+      pinMode(p.cs, OUTPUT);
+      digitalWrite(p.cs, HIGH);
+      pinMode(p.sclk, OUTPUT);
+      digitalWrite(p.sclk, LOW);
+      pinMode(p.dc, OUTPUT);
       epdCmdRead(p, UC81XX_CMD_RMTP, raw, sizeof(raw));
+      releaseDisplayPins(p);
       memcpy(g_probeDiag.mtp, raw + 1, sizeof(g_probeDiag.mtp));
       g_probeDiag.mtpValid = true;
-      Serial.printf("[%lu] [XTDET] X4C: VER=%02X %02X %02X, MTP[0x000..0x02F]:", millis(), ver[0], ver[1], ver[2]);
+      Serial.printf("[%lu] [XTDET] X4C: VER=%02X %02X %02X unrecognized, MTP[0x000..0x02F]:", millis(), ver[0],
+                    ver[1], ver[2]);
       for (size_t i = 0; i < sizeof(g_probeDiag.mtp); i++) Serial.printf(" %02X", g_probeDiag.mtp[i]);
       Serial.printf("\n");
     }
-    // Unrecognized (0xFF float / 0x00) still defaults to UC8279: every field
-    // X4C seen without hw_calib carries a UC part (an SSD1677 answers the SSD
-    // init with real BUSY pulses; these units show 0 ms waits instead). A
-    // factory SSD1677 unit is expected to carry screenType=3 and never reach
-    // this path.
+    if (haveScreenType && !screenTypeIsUltraChip(screenType)) {
+      // An explicit non-UltraChip value (stock writes 3) is a positive SSD1677
+      // verdict.
+      if (Serial) Serial.printf("[%lu] [XTDET] X4C: keeping SSD1677 (screenType=%u)\n", millis(), screenType);
+      return false;
+    }
+    // UltraChip screenType picks the part; with none, default to UC8279: every
+    // field X4C seen without hw_calib carries a UC part (an SSD1677 answers the
+    // SSD init with real BUSY pulses; these units show 0 ms waits instead).
+    const bool nvs8179 = haveScreenType && (screenType == 1 || screenType == 0x0B);
     BoardConfig::ACTIVE.displayController =
-        is8179 ? BoardConfig::DisplayController::UC8179 : BoardConfig::DisplayController::UC8279;
-    if (is8179 || is8279) BoardConfig::ACTIVE.displayControllerVariant = id;
+        nvs8179 ? BoardConfig::DisplayController::UC8179 : BoardConfig::DisplayController::UC8279;
     g_probeDiag.promoted = true;
+    if (Serial)
+      Serial.printf("[%lu] [XTDET] X4C: -> %s (%s)\n", millis(), nvs8179 ? "UC8179" : "UC8279",
+                    haveScreenType ? "NVS screenType" : "default");
     return true;
   }
 #endif  // FREEINK_DEVICE_X4CLASSIC
@@ -503,27 +530,23 @@ bool applyXteinkDisplayController() {
   switch (BoardConfig::ACTIVE.displayController) {
     case BoardConfig::DisplayController::SSD1677: {
       // X4-family boards can carry either UltraChip part; VER byte2 (LUT_VER)
-      // tells them apart per the vendor reference: 0x01 = UC8179, 0x02/0x68 =
-      // UC8279 (800x480 variant), 0x69 = reserved UC8279. The X4 Pro 260917
-      // stock build's panel LUT registry adds 0x03 (QY-class, shares the 0x02
-      // tables) and 0x67 (UC8279 driven from OTP only — no external-LUT set;
-      // the driver reports grayscale unsupported for it). Anything else is
-      // unrecognized — take the UC8179 driver, the variant every unit benched
-      // so far has carried (observed VER=00 00 01 FF FF).
+      // tells them apart (verIdIsUc8279). Anything else is unrecognized — take
+      // the UC8179 driver, the variant every unit benched so far has carried
+      // (observed VER=00 00 01 FF FF).
       const uint8_t lutVer = ver[2];
       g_probeDiag.promoted = true;
-      if (lutVer == 0x02 || lutVer == 0x03 || lutVer == 0x67 || lutVer == 0x68 || lutVer == 0x69) {
+      if (verIdIsUc8279(lutVer)) {
         BoardConfig::ACTIVE.displayController = BoardConfig::DisplayController::UC8279;
         BoardConfig::ACTIVE.displayControllerVariant = lutVer;
         if (Serial)
           Serial.printf("[%lu] [XTDET] promoted SSD1677 -> UC8279 800x480 (LUT_VER=%02X%s)\n", millis(), lutVer,
-                        lutVer == 0x69 ? ", reserved" : lutVer == 0x67 ? ", OTP-only" : "");
+                        lutVer == 0x67 ? ", OTP-only" : "");
       } else {
         BoardConfig::ACTIVE.displayController = BoardConfig::DisplayController::UC8179;
         BoardConfig::ACTIVE.displayControllerVariant = lutVer;
         if (Serial)
           Serial.printf("[%lu] [XTDET] promoted SSD1677 -> UC8179 (LUT_VER=%02X%s)\n", millis(), lutVer,
-                        lutVer == 0x01 ? "" : ", unrecognized -> UC8179 default");
+                        verIdIsUc8179(lutVer) ? "" : ", unrecognized -> UC8179 default");
       }
       return true;
     }

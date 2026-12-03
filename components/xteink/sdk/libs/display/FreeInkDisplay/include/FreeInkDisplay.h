@@ -89,6 +89,13 @@ class FreeInkDisplay {
   // runtime-selected; a single-device build gets exactly that panel's size.
   static constexpr uint32_t MAX_BUFFER_SIZE = BoardConfig::MAX_FRAMEBUFFER_BYTES;
 
+  // Selected controller/backend identity; nullptr until a driver is selected by begin().
+  // Read-only: never probes hardware or substitutes the board profile default.
+  const char* getControllerName() const;
+  // Panel part number when the board's probe identified one; nullptr otherwise.
+  // Read-only like getControllerName().
+  const char* getPanelName() const;
+
   // Runtime dimensions
   uint16_t getDisplayWidth() const { return displayWidth; }
   uint16_t getDisplayHeight() const { return displayHeight; }
@@ -151,9 +158,12 @@ class FreeInkDisplay {
   void cleanupGrayscaleBuffers(const uint8_t* bwBuffer);
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
   // Restore controller RAM and frameBuffer to the BW baseline after grayscale.
-  // Uses frameBufferActive as the source (falls back to frameBuffer when the
-  // secondary buffer has been released). Call once per page-turn after
-  // displayGrayBuffer() to ensure the next BW draw targets a valid BW frame.
+  // frameBufferActive is the only valid source: the caller is always inside a
+  // grayscale plane pass, which has left frameBuffer holding a PLANE, so there is
+  // no fallback. With the secondary away (lent or released) the driver is told
+  // there is no baseline and takes a clean sync on its next push. Call once per
+  // page-turn after displayGrayBuffer() to ensure the next BW draw targets a
+  // valid BW frame.
   void cleanupGrayscaleWithPreviousBuffer();
 #endif
 
@@ -190,9 +200,16 @@ class FreeInkDisplay {
   // can skip overlap scaffolding (e.g. whole-plane grayscale buffers) when
   // there is nothing to overlap.
   bool supportsAsyncRefresh() const;
+  // End-of-frame idle power policy, currently Picco only. Call under the same
+  // bus/render lock as drawing, after ALL grayscale uploads and cleanup.
+  // Completes pending refreshes, then powers down analog circuitry, not RAM.
+  void powerOffBetweenFrames();
   // True when the selected driver can use an ordinary deferred B/W refresh as
   // the base for a following grayscale pass.
   bool supportsAsyncGrayscaleBase() const;
+  bool supportsDeferredGrayscaleBase() const;
+  // Framebuffer must remain unchanged until waitRefreshComplete().
+  bool displayGrayscaleBaseAsync(RefreshMode fallback = FAST_REFRESH);
 
   // ------------------------------------------------------------------------
   // CrossPoint EInkDisplay compatibility surface.
@@ -265,6 +282,10 @@ class FreeInkDisplay {
 
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
+  // Replace the rectangle with B/W framebuffer pixels while retaining the grayscale outside it.
+  // Returns false without repainting when the driver cannot preserve the visible frame.
+  bool canUpdateGrayscaleWindow() const;
+  bool displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
   void displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH);
 
@@ -272,6 +293,17 @@ class FreeInkDisplay {
 
   // Hint the X3 policy to run a one-shot full resync on next update.
   void requestResync(uint8_t settlePasses = 0);
+  // True while book pages are presented (see PanelDriver::setReaderRefresh).
+  void setReaderRefresh(bool reading);
+  // True asks overlay passes for every gray level (see PanelDriver::setOverlayFullTone).
+  void setOverlayFullTone(bool fullTone);
+  // One-shot work to run while the next display call's page-turn waveform
+  // drives the panel; it lasts for that one call. It must not touch the
+  // display or write its frame buffer, and runs with the caller's locks held
+  // (see PanelDriver::setRefreshIdleHook). Only drivers that support it run it.
+  void setRefreshIdleHook(void (*hook)(void* ctx), void* ctx);
+  // Physical-pixel rectangle; restore=true removes the overlay from the retained gray image.
+  bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool restore = false);
   void skipInitialResync();
   void beginDisplayWork();
   void abortPostRefresh();
@@ -472,6 +504,8 @@ class FreeInkDisplay {
   bool _singleBufferFastDiff = false;
   bool _fastGrayscaleLut = false;
   bool _inverted = false;
+  // Overlay grayscale passes are allowed in the current polarity.
+  bool grayAllowed() const;
   bool _inversionDirty = false;
 
   // Runtime display geometry (seeded from the driver at begin()).
